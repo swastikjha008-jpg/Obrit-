@@ -148,7 +148,15 @@ function Camera({ action, onZoom, network }: Pick<GalaxySceneProps, "action" | "
 
 export default function GalaxyScene({ wallets, transactions, network, selected, onSelect, onZoom, paused, lowQuality, action }: GalaxySceneProps) {
   const visibleWallets = wallets.filter((wallet) => matchesNetwork(wallet.network, network));
-  const byAddress = useMemo(() => new Map(wallets.map((wallet) => [wallet.address, wallet])), [wallets]);
+  const visibleChains = (["solana", "ethereum"] as const).filter((chain) => matchesNetwork(chain, network));
+  const byAddress = useMemo(() => new Map(wallets.map((wallet) => [`${wallet.network}:${wallet.address}`, wallet])), [wallets]);
+  const cometLimit = network === "all" ? (lowQuality ? 1 : 2) : (lowQuality ? 3 : 5);
+  const comets = visibleChains.flatMap((chain) => transactions.flatMap((transaction) => {
+    if (transaction.network !== chain || !transaction.from || !transaction.to) return [];
+    const from = byAddress.get(`${chain}:${transaction.from}`);
+    const to = byAddress.get(`${chain}:${transaction.to}`);
+    return from && to ? [{ transaction, from, to }] : [];
+  }).slice(0, cometLimit));
   return (
     <Canvas camera={{ position: cameraPosition, fov: 53, near: 0.1, far: 90 }} dpr={lowQuality ? 1 : [1, 1.5]}
       frameloop={paused ? "demand" : "always"} gl={{ antialias: !lowQuality, powerPreference: "low-power" }}
@@ -156,15 +164,13 @@ export default function GalaxyScene({ wallets, transactions, network, selected, 
       <color attach="background" args={["#06080f"]} />
       <ParticleGalaxy mode="starfield" colors={skyPalette} seed={24905} particleCount={lowQuality ? 1450 : 4800}
         spread={32} density={0.72} glow={52} particleSize={1.9} />
-      {(["solana", "ethereum"] as const).filter((chain) => matchesNetwork(chain, network)).map((chain) => (
+      {visibleChains.map((chain) => (
         <Galaxy key={chain} chain={chain} lowQuality={lowQuality} paused={paused} offset={chainOffset(chain, network)} />
       ))}
       {visibleWallets.map((wallet) => <WalletNode key={wallet.address} wallet={wallet} offset={chainOffset(wallet.network, network)} selected={selected === wallet.address} onSelect={onSelect} />)}
-      {transactions.slice(0, lowQuality ? 3 : 5).map((transaction, index) => {
-        const from = transaction.from ? byAddress.get(transaction.from) : undefined;
-        const to = transaction.to ? byAddress.get(transaction.to) : undefined;
-        return from && to ? <Comet key={transaction.id ?? transaction.hash} from={from} to={to} offset={chainOffset(transaction.network, network)} paused={paused} index={index} /> : null;
-      })}
+      {comets.map(({ transaction, from, to }, index) => (
+        <Comet key={transaction.id ?? transaction.hash} from={from} to={to} offset={chainOffset(transaction.network, network)} paused={paused} index={index} />
+      ))}
       <Camera action={action} onZoom={onZoom} network={network} />
     </Canvas>
   );
