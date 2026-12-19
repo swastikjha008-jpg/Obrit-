@@ -21,33 +21,33 @@ export function useLiveBlockchain(networks: readonly Network[], paused: boolean)
     const controller = new AbortController();
     let timer = 0;
     let failures = 0;
-    const chain = networks.length === 1 ? networks[0] : "all";
-
     async function poll() {
       timer = 0;
       if (!document.hidden) {
-        const [activity, ...results] = await Promise.allSettled([
-          fetchOrbit<FeedResponse>(`transactions?chain=${chain}&limit=50`, controller.signal),
-          ...networks.map(async (network) => [network, liveStats(await fetchOrbit<MetricsResponse>(
-            `networks/${network}/metrics`, controller.signal,
-          ))] as const),
-        ] as const);
+        const samples = await Promise.all(networks.map(async (network) => {
+          const [activity, metrics] = await Promise.allSettled([
+            fetchOrbit<FeedResponse>(`transactions?chain=${network}&limit=50`, controller.signal),
+            fetchOrbit<MetricsResponse>(`networks/${network}/metrics`, controller.signal),
+          ]);
+          return { network, activity, metrics };
+        }));
         if (controller.signal.aborted) return;
-        const metrics = results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
-        failures = activity.status === "fulfilled" ? 0 : Math.min(3, failures + 1);
+        const available = samples.filter(({ activity }) => activity.status === "fulfilled" && !activity.value.unavailable.length).length;
+        failures = available ? 0 : Math.min(3, failures + 1);
         setFeed((current) => {
-          const stats = { ...current.stats, ...Object.fromEntries(metrics) };
-          if (activity.status === "rejected") return { ...current, stats, state: "unavailable" };
-          const items = activity.value.items.map(liveTransaction);
-          const entries = new Map<string, Transaction>();
-          for (const tx of [...items, ...current.transactions]) {
-            if (tx.id && !entries.has(tx.id)) entries.set(tx.id, tx);
-          }
-          const transactions = [...entries.values()]
-            .sort((left, right) => (right.timestamp ?? "").localeCompare(left.timestamp ?? ""))
-            .slice(0, 100);
-          const partial = networks.length < 2 || metrics.length < networks.length || activity.value.unavailable.length > 0;
-          return { transactions, stats, state: partial ? "partial" : "live" };
+          const stats = { ...current.stats };
+          const transactions = samples.flatMap(({ network, activity, metrics }) => {
+            if (metrics.status === "fulfilled") stats[network] = liveStats(metrics.value);
+            const items = activity.status === "fulfilled" ? activity.value.items.map(liveTransaction) : [];
+            const previous = current.transactions.filter((transaction) => transaction.network === network);
+            const entries = new Map<string, Transaction>();
+            for (const transaction of [...items, ...previous]) {
+              if (transaction.id && !entries.has(transaction.id)) entries.set(transaction.id, transaction);
+            }
+            return [...entries.values()].sort(newestFirst).slice(0, 50);
+          }).sort(newestFirst);
+          const complete = available === 2 && samples.every(({ metrics }) => metrics.status === "fulfilled");
+          return { transactions, stats, state: complete ? "live" : available ? "partial" : "unavailable" };
         });
       }
       timer = window.setTimeout(poll, Math.min(60_000, 12_000 * 2 ** failures));
@@ -69,6 +69,10 @@ export function useLiveBlockchain(networks: readonly Network[], paused: boolean)
   }, [networks, paused]);
 
   return feed;
+}
+
+function newestFirst(left: Transaction, right: Transaction) {
+  return (right.timestamp ?? "").localeCompare(left.timestamp ?? "");
 }
 
 export interface WalletDetails {

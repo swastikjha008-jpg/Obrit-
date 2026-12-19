@@ -17,6 +17,7 @@ function get(path: string, query = "") {
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 describe("live backend integration", () => {
@@ -38,6 +39,7 @@ describe("live backend integration", () => {
     };
     const results: Record<string, unknown> = {
       getSlot: 120,
+      getBlocks: [113, 118],
       getBlock: { transactions: [parsed], blockTime: parsed.blockTime },
       getRecentPerformanceSamples: [{ samplePeriodSecs: 10, numNonVoteTransactions: 3200, numSlots: 24 }],
       getBalance: { value: "18446744073709551615" },
@@ -55,6 +57,7 @@ describe("live backend integration", () => {
     const { data } = await feed.json() as { data: { items: Tx[] } };
     const activity = data.items.map(liveTransaction);
     expect(activity[0]).toMatchObject({ hash: signature, displayAmount: "0.0000025", symbol: "SOL", status: "success" });
+    expect(data.items[0]).toMatchObject({ blockOrSlot: "118", finality: "finalized" });
     expect(walletsFromFeed(activity).map((wallet) => wallet.address)).toEqual([address, receiver]);
 
     const metrics = await get("networks/solana/metrics");
@@ -63,6 +66,47 @@ describe("live backend integration", () => {
     expect((await balance.json()).data).toMatchObject({ balanceAtomic: "18446744073709551615", decimals: 9 });
     const history = await get(`wallets/solana/${address}/transactions`, "?limit=8");
     expect((await history.json()).data.items[0]).toMatchObject({ transactionId: signature });
+  });
+
+  it("serves a sampled Solana feed when the provider rejects full block reads", async () => {
+    vi.stubEnv("SOLANA_RPC_URL", "https://solana.orbit.test");
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 30_000);
+    const fallbackSignature = "4" + "1".repeat(86);
+    const rpc = vi.fn(async (_url: string, request: RequestInit) => {
+      const { method, params } = JSON.parse(String(request.body)) as { method: string; params: unknown[] };
+      if (method === "getBlock") {
+        return Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32004, message: "Block unavailable" } });
+      }
+      const results: Record<string, unknown> = {
+        getSlot: 900,
+        getBlocks: [880, 895],
+        getSignaturesForAddress: [{ signature: fallbackSignature }],
+        getTransaction: {
+          slot: 898,
+          blockTime: 1700000000,
+          transaction: {
+            signatures: [fallbackSignature],
+            message: { accountKeys: [address], instructions: [] },
+          },
+          meta: { err: null },
+        },
+      };
+      if (method === "getSignaturesForAddress") {
+        expect(params).toEqual(["TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", { commitment: "confirmed", limit: 8 }]);
+      }
+      if (!(method in results)) throw new Error("Unexpected RPC method " + method);
+      return Response.json({ jsonrpc: "2.0", id: 1, result: results[method] });
+    });
+    vi.stubGlobal("fetch", rpc);
+
+    const response = await get("transactions", "?chain=solana");
+    expect(response.status).toBe(200);
+    expect((await response.json()).data).toMatchObject({
+      sampled: true,
+      unavailable: [],
+      items: [{ transactionId: fallbackSignature, chain: "solana", blockOrSlot: "898" }],
+    });
+    expect(rpc).toHaveBeenCalledTimes(5);
   });
 
   it("serves Ethereum native balances through the bundled provider", async () => {

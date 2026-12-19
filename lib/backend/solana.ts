@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { ApiError, Tx, cached, limiter, rpcUrl, base58Bytes } from "./core";
 const run = limiter(4);
+const TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 const TOKENS: Record<string, string> = {
   EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v: "USDC",
   Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB: "USDT",
@@ -56,16 +57,40 @@ export function normalize(raw: any, slot: number, time: number | null, finality 
     amountAtomic: null, decimals: null, symbol: null });
   return out.slice(0, 10);
 }
-export const recent = () => cached("sol:recent", 5_000, async () => {
-  const tip: number = await rpc("getSlot", [{ commitment: "confirmed" }]);
-  for (let slot = tip - 2; slot > tip - 6; slot--) {
-    const block = await rpc("getBlock", [slot, { ...opts, rewards: false, transactionDetails: "full" }]).catch(() => null);
-    if (!block) continue;
-    return block.transactions
+async function recentBlockEvents(): Promise<Tx[]> {
+  const commitment = "finalized";
+  const tip: number = await rpc("getSlot", [{ commitment }]);
+  const slots: number[] = await rpc("getBlocks", [Math.max(0, tip - 32), tip, { commitment }]);
+  for (const slot of slots.slice(-2).reverse()) {
+    const block = await rpc("getBlock", [slot, {
+      ...opts, commitment, rewards: false, transactionDetails: "full",
+    }]);
+    if (!block?.transactions) continue;
+    const events = block.transactions
       .filter((t: any) => !t.transaction.message.instructions.some((i: any) => i.programId === "Vote111111111111111111111111111111111111111"))
-      .slice(0, 100).flatMap((t: any) => normalize(t, slot, block.blockTime)).slice(0, 150) as Tx[];
+      .slice(0, 100).flatMap((t: any) => normalize(t, slot, block.blockTime, commitment)).slice(0, 150) as Tx[];
+    if (events.length) return events;
   }
-  throw new ApiError(502, "No recent Solana block available");
+  return [];
+}
+
+export const recent = () => cached("sol:recent", 5_000, async () => {
+  try {
+    const events = await recentBlockEvents();
+    if (events.length) return events;
+  } catch (error) {
+    if (error instanceof ApiError && (error.status === 429 || error.status === 503)) throw error;
+  }
+
+  // Full blocks may be unavailable from the configured provider. Keep a bounded
+  // sample of SPL Token transactions using the same provider.
+  const signatures: { signature: string }[] = await rpc("getSignaturesForAddress", [
+    TOKEN_PROGRAM, { commitment: "confirmed", limit: 8 },
+  ]);
+  const results = await Promise.allSettled(signatures.slice(0, 8).map(({ signature }) => detail(signature)));
+  const events = results.flatMap((result) => result.status === "fulfilled" ? result.value : []);
+  if (!events.length && results.length) throw new ApiError(502, "Solana transaction details unavailable");
+  return events;
 });
 export const metrics = () => cached("sol:metrics", 15_000, async () => {
   const [slot, samples] = await Promise.all([rpc("getSlot", [{ commitment: "confirmed" }]), rpc("getRecentPerformanceSamples", [5])]);
